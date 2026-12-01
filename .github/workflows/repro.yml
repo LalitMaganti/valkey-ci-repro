@@ -5,6 +5,9 @@ on:
       sha:
         description: valkey-io/valkey commit
         required: true
+      only-certs:
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -45,6 +48,7 @@ jobs:
         command: cd valkey && ./utils/gen-test-certs.sh
   # ci.yml test-tls-only, as is
   tls-only:
+    if: ${{ !inputs.only-certs }}
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +81,7 @@ jobs:
       run: ./runtest --verbose --single unit/tls --dump-logs --tls
   # ci.yml test-ubuntu-latest-cmake-tls (whole suite over TLS), after only
   cmake-tls:
+    if: ${{ !inputs.only-certs }}
     name: test-ubuntu-latest-cmake-tls after
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: valkey}}
@@ -98,3 +103,18 @@ jobs:
         sudo apt-get install -y tcl8.6 tclx tcl-tls
         ./utils/gen-test-certs.sh
         ./build-release/runtest --verbose --tags -slow --dump-logs --tls
+  # OpenSSL 1.1.1: does genpkey know group:ffdhe2048, and does the patched script run?
+  compat-almalinux8:
+    runs-on: ubuntu-latest
+    container: almalinux:8
+    steps:
+    - run: dnf install -y -q git openssl python3 >/dev/null
+    - uses: actions/checkout@v6
+      with: {path: repro}
+    - uses: actions/checkout@v6
+      with: {repository: valkey-io/valkey, ref: '${{ inputs.sha }}', path: valkey}
+    - run: openssl version
+    - run: openssl genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048 || echo group-unsupported
+    - run: openssl genpkey -genparam -algorithm DH -pkeyopt dh_param:ffdhe2048 || echo dh_param-unsupported
+    - working-directory: valkey
+      run: git apply ../repro/patches/after.patch && ./utils/gen-test-certs.sh >/dev/null && openssl dhparam -in tests/tls/valkey.dh -check -noout && ls tests/tls | wc -l
