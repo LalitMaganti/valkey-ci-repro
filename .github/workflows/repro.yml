@@ -1,0 +1,100 @@
+name: CI waste repro (valkey TLS test certs)
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: valkey-io/valkey commit
+        required: true
+permissions:
+  contents: read
+env:
+  SHA: ${{ inputs.sha }}
+jobs:
+  certs:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, after]
+        mode: [untraced, traced]
+    name: certs ${{ matrix.variant }} ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+      with: {path: repro}
+    - uses: actions/checkout@v6
+      with: {repository: valkey-io/valkey, ref: '${{ inputs.sha }}', path: valkey}
+    - name: apply patch
+      if: matrix.variant == 'after'
+      run: cd valkey && git apply ../repro/patches/after.patch
+    - name: Runner hardware
+      run: nproc; lscpu | grep -E 'Model name'; openssl version
+    - name: gen-test-certs.sh x6 (untraced, timed)
+      if: matrix.mode == 'untraced'
+      working-directory: valkey
+      run: |
+        for i in 1 2 3 4 5 6; do
+          rm -rf tests/tls
+          s=$(date +%s%N); ./utils/gen-test-certs.sh >/dev/null 2>&1; e=$(date +%s%N)
+          echo "CERTS_MS ${{ matrix.variant }} $(( (e-s)/1000000 ))" | tee -a $GITHUB_STEP_SUMMARY
+        done
+        openssl dhparam -in tests/tls/valkey.dh -check -noout
+    - uses: LalitMaganti/buildprof@v0.3.0
+      if: matrix.mode == 'traced'
+      with:
+        artifact-name: valkey-certs-${{ matrix.variant }}
+        command: cd valkey && ./utils/gen-test-certs.sh
+  # ci.yml test-tls-only, as is
+  tls-only:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, after]
+    name: test-tls-only ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: valkey}}
+    steps:
+    - uses: actions/checkout@v6
+      with: {path: repro}
+    - uses: actions/checkout@v6
+      with: {repository: valkey-io/valkey, ref: '${{ inputs.sha }}', path: valkey}
+    - name: apply patch
+      if: matrix.variant == 'after'
+      run: git apply ../repro/patches/after.patch
+    - run: nproc; lscpu | grep -E 'Model name'; openssl version
+    - name: generate-test-certificates
+      run: ./utils/gen-test-certs.sh
+    - name: install-test-dependencies
+      run: sudo apt-get install -y tcl8.6 tclx tcl-tls
+    - name: make-tls-module
+      run: make -j4 BUILD_TLS=module SERVER_CFLAGS='-Werror'
+    - name: test-tls-module
+      run: ./runtest --verbose --single unit/tls --dump-logs --tls-module
+    - name: make-tls-builtin
+      run: |
+        make distclean
+        make -j4 BUILD_TLS=yes SERVER_CFLAGS='-Werror'
+    - name: test-tls-builtin
+      run: ./runtest --verbose --single unit/tls --dump-logs --tls
+  # ci.yml test-ubuntu-latest-cmake-tls (whole suite over TLS), after only
+  cmake-tls:
+    name: test-ubuntu-latest-cmake-tls after
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: valkey}}
+    steps:
+    - uses: actions/checkout@v6
+      with: {path: repro}
+    - uses: actions/checkout@v6
+      with: {repository: valkey-io/valkey, ref: '${{ inputs.sha }}', path: valkey}
+    - run: git apply ../repro/patches/after.patch
+    - name: cmake and make
+      run: |
+        sudo apt-get install -y cmake pkg-config libzstd-dev libssl-dev
+        mkdir -p build-release
+        cd build-release
+        cmake -DCMAKE_BUILD_TYPE=Release .. -DBUILD_TLS=yes -DBUILD_ZSTD=yes -DBUILD_UNIT_GTESTS=yes
+        make -j$(nproc)
+    - name: test
+      run: |
+        sudo apt-get install -y tcl8.6 tclx tcl-tls
+        ./utils/gen-test-certs.sh
+        ./build-release/runtest --verbose --tags -slow --dump-logs --tls
